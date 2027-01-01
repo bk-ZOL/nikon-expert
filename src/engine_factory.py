@@ -22,7 +22,7 @@ def create_engine(team_id: str = "default"):
     """
     from llama_index.core import VectorStoreIndex, StorageContext, Settings
     from llama_index.core.retrievers import VectorIndexRetriever
-    from llama_index.vector_stores.qdrant import QdrantVectorStore
+    from src.model_vector import ModelQdrantVectorStore as QdrantVectorStore
     from qdrant_client import QdrantClient
     from qdrant_client.models import Distance, VectorParams
     from src.fts_factory import create_fts_connection
@@ -73,6 +73,7 @@ def create_engine(team_id: str = "default"):
 
     return {
         "retriever": retriever,
+        "index": index,
         "reranker": None,  # Reranker loaded separately if needed
         "client": client,
         "collection": collection,

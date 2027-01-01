@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from mcp.server.fastmcp import FastMCP
+from src.text_focus import ERROR_SNIPPET_CHARS, SEARCH_SNIPPET_CHARS, _focus_text
 
 _initialized = False
 
@@ -101,7 +102,8 @@ def nikon_query(question: str, mode: str = "auto") -> str:
 def nikon_search(query: str, doc_type: str = "", machine_model: str = "", limit: int = 8) -> str:
     """Full-text keyword search Nikon Expert knowledge base (no LLM call).
 
-    Use for fast source lookup, verifying references, or exploring KB content.
+    Search for all keywords first. If none match together, results are explicitly
+    marked as OR matches and ranked by number of matched terms, then BM25.
 
     Args:
         query: Search keywords (e.g. "stage calibration", "E-5301")
@@ -109,28 +111,25 @@ def nikon_search(query: str, doc_type: str = "", machine_model: str = "", limit:
         machine_model: Filter by model (e.g. "NSR-S630D")
         limit: Max results (default 8)
     """
-    from src.fulltext import search_fts
-
-    kwargs = {"query": query, "limit": limit}
-    if doc_type:
-        kwargs["doc_type"] = doc_type
-    if machine_model:
-        kwargs["machine_model"] = machine_model
+    from src.fulltext import OR_FALLBACK_NOTICE, search_fts_ex
+    from src.machine_model import display_model, split_model_query
 
     try:
-        results = search_fts(**kwargs)
+        results, used_or = search_fts_ex(query, doc_type, machine_model, limit, allow_or=True)
     except Exception as e:
         return f"Search error: {e}"
 
+    lines = [OR_FALLBACK_NOTICE] if used_or else []
     if not results:
-        return f"No results for: {query}"
+        return "\n".join(lines + [f"No results for: {query}"])
 
-    lines = [f"{len(results)} results for: {query}", ""]
+    focus_query = split_model_query(query, machine_model)[0] if (query or "").strip() else query
+    lines.extend([f"{len(results)} results for: {query}", ""])
     for i, r in enumerate(results, 1):
         lines.append(f"[{i}] {r.get('doc_name', '?')} | {r.get('section_title', '')}")
-        lines.append(f"    Type: {r.get('doc_type', '')} | Score: {r.get('score', 0):.2f}")
-        text = r.get("text", "")[:300]
-        lines.append(f"    {text}...")
+        model = display_model(r.get("machine_model"), r.get("doc_name"))
+        lines.append(f"    Type: {r.get('doc_type', '')} | Model: {model} | Score: {r.get('score', 0):.2f}")
+        lines.append(_focus_text(r.get("text", ""), focus_query, SEARCH_SNIPPET_CHARS))
         lines.append("")
 
     return "\n".join(lines)
@@ -142,31 +141,30 @@ def nikon_search_error_code(code: str, limit: int = 8) -> str:
     Field notation like STG-29-80 (controller-main-detail) is converted to the manual's
     main code 29H / detail 80H, with the original text from e_st_0540 and the Error Code List.
 
-    Uses phrase matching for precise error code retrieval.
+    Unit codes such as WLSP-F4-21 or F3-47 are resolved from indexed titles.
+    If several codes match, choose a unit and full code from the candidates.
 
     Args:
         code: The exact error code
         limit: Max results (default 8)
     """
-    from src.fulltext import search_fts_exact
-    from src.error_code import lookup as _conv
+    from src.error_code import lookup_args, result_labels, search_error_code
 
+    code, model = lookup_args(code)
     try:
-        conv = _conv(code)                 # 现场写法 STG-29-80 → 手册主码 29H / 细分码 80H + 原文
+        conv, query, results = search_error_code(code, limit=limit, want_models=model)
     except Exception as e:
-        conv = f"(error code conversion failed: {e})"
-    try:
-        results = search_fts_exact(code.strip(), limit=limit)
-    except Exception as e:
-        return (conv + "\n\n" if conv else "") + f"Error: {e}"
+        return f"Error: {e}"
 
+    if conv and not query:
+        return conv
     if not results:
         return (conv + "\n\n" if conv else "") + f"No records for: {code}"
 
     lines = ([conv, ""] if conv else []) + [f"Error code: {code} — {len(results)} matches", ""]
     for i, r in enumerate(results, 1):
-        lines.append(f"[{i}] {r.get('doc_name', '')} | {r.get('section_title', '')}")
-        lines.append(f"    {r.get('text', '')[:400]}")
+        lines.append(f"[{i}] {result_labels(r)} {r.get('doc_name', '')} | {r.get('section_title', '')}")
+        lines.append(_focus_text(r.get("text", ""), r.get("focus", query), ERROR_SNIPPET_CHARS))
         lines.append("")
 
     return "\n".join(lines)

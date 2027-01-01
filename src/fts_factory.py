@@ -15,6 +15,8 @@ def create_fts_connection(
     prefix = "" if team_id == "default" else f"{team_id}_"
 
     conn = sqlite3.connect(db_path, check_same_thread=False)
+    from src.machine_model import sql_model_match
+    conn.create_function("model_match", 2, sql_model_match, deterministic=True)
     conn.execute(f"""
         CREATE VIRTUAL TABLE IF NOT EXISTS [{prefix}doc_fts] USING fts5(
             doc_id, doc_name, doc_type, machine_model, section_title, text,

@@ -383,7 +383,7 @@ def ingest_dispatch(local_path: Path, doc_type: str):
     elif suffix in (".md", ".txt"):
         from src.fulltext import index_directory
         index_directory(str(local_path.parent), pattern=local_path.name,
-                        doc_type=doc_type)
+                        doc_type=doc_type, machine_model=model)
     else:
         print(f"    ⏭  不支持的格式，只镜像不摄入: {local_path.name}")
         return

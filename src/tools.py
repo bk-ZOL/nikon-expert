@@ -10,6 +10,8 @@ from typing import List
 
 from llama_index.core.tools import FunctionTool
 
+from src.text_focus import ERROR_SNIPPET_CHARS, _focus_text
+
 
 # ── 来源收集器 ──────────────────────────────────────────────────
 class SourceCollector:
@@ -116,7 +118,9 @@ class SourceCollector:
 
 
 # ── 命中结果 → 给 LLM 的文本 ─────────────────────────────────────
-def _format(results: list, empty: str, max_chars: int = 500) -> str:
+def _format(results: list, empty: str, max_chars: int = 500, query: str = "", *, error_code=False) -> str:
+    from src.error_code import result_labels
+    from src.machine_model import display_model
     if not results:
         return empty
     lines = []
@@ -124,8 +128,10 @@ def _format(results: list, empty: str, max_chars: int = 500) -> str:
         name = r.get("doc_name", "?")
         section = r.get("section_title", "")
         dtype = r.get("doc_type", "")
-        head = f"[{i}] {name}" + (f" — {section}" if section else "") + (f" ({dtype})" if dtype else "")
-        text = (r.get("text", "") or "").strip().replace("\n", " ")[:max_chars]
+        labels = result_labels(r) if error_code else f"[{display_model(r.get('machine_model'), name)}]"
+        head = f"[{i}] {labels} {name}" + (f" — {section}" if section else "") + (f" ({dtype})" if dtype else "")
+        text = (r.get("text", "") or "").strip()
+        text = _focus_text(text, r.get("focus", query), max_chars) if query else text.replace("\n", " ")[:max_chars]
         lines.append(f"{head}\n{text}")
     return "\n\n".join(lines)
 
@@ -137,7 +143,7 @@ def build_tools(collector: SourceCollector, retriever=None, question: str = "", 
     retriever: 语义检索器（engine 的 VectorIndexRetriever）。为空则语义工具降级为关键词搜索。
     """
     # 问题（或追问时上一句）点名了机型 → 各检索工具只留该机型 / 通用的资料（2026-10-15：问 207 混进 308 手册）
-    from src.machine_model import models_in_query, matches_query_models
+    from src.machine_model import models_in_query, split_model_query
     want = models_in_query(question or "")
     if not want:
         from src.agent import history_text
@@ -146,10 +152,9 @@ def build_tools(collector: SourceCollector, retriever=None, question: str = "", 
                 want = models_in_query(history_text(m.get("content")))
                 break
 
-    def _by_model(results):
-        return [r for r in results if matches_query_models(r.get("machine_model", ""), want)] if want else results
+    machine_model = ",".join(want)
 
-    from src.fulltext import search_fts, search_fts_exact
+    from src.fulltext import OR_FALLBACK_NOTICE, search_fts, search_fts_ex
 
     # 本次运行的工具调用记忆：同一 (工具,参数) 只真正执行一次，
     # 重复调用直接返回提示，避免小模型 ReAct 在工具间空转、无谓消耗迭代。
@@ -180,33 +185,36 @@ def build_tools(collector: SourceCollector, retriever=None, question: str = "", 
     def error_code_lookup(code: str) -> str:
         """精确查询某个 Nikon Error Code（如 E-5301、P-12345、ALM-04）的原厂记录与含义。
         现场写法 STG-29-80（控制器-主码-细分码）会自动换算成手册里的主码 29H / 细分码 80H 并给出原文。
+        WLSP-F4-21、F3-47 等单元码简写按原文标题换算，多个候选时请用户确认单元和完整码。
         当故障描述中出现明确的报警码 / error code 时，优先用本工具。
         参数 code: 报警码字符串。"""
-        from src.error_code import from_screen
-        code = (from_screen(code) or [code])[0]   # 报警界面原文 → STG-10-17
+        from src.error_code import lookup_args, search_error_code
+        code, model = lookup_args(code, want)
         def run():
-            from src import acl
-            from src.error_code import lookup as _conv
-            # 换算读的是 207 的错误信息原文（data/kwiki_mirror/5.Error code），没有对应权限就不给
-            conv = _conv(code) if acl.can_see(None, "oem_manual", "S207D") else ""
-
-            results = _by_model(search_fts_exact(code.strip(), limit=12))[:6]
+            conv, query, results = search_error_code(code, limit=6, want_models=model)
+            if conv and not query:
+                return conv
             collector.add(results, tool="error_code_lookup")
-            found = _format(results, empty=f"知识库中未找到 {code} 的记录。")
-            return (f"{conv}\n\n【知识库里提到 {code.strip()} 的记录（履历/日志等）】\n{found}") if conv else found
-        return _memo("error_code_lookup", code, run)
+            found = _format(results, empty=f"知识库中未找到 {code} 的记录。",
+                            max_chars=ERROR_SNIPPET_CHARS, query=query, error_code=True)
+            return f"{conv}\n\n【知识库里提到 {query} 的记录】\n{found}" if conv else found
+        return _memo("error_code_lookup", f"{model} {code}", run)
 
     def keyword_search(query: str) -> str:
         """按关键词做全文精确搜索（手册、Checksheet、笔记）。
         适合查具体部件名、参数名、操作步骤等确定性关键词。
         参数 query: 空格分隔的关键词。"""
         def run():
-            results = _by_model(search_fts(query.strip(), limit=12))[:6]
+            raw = query.strip()
+            keywords, models = split_model_query(raw, machine_model) if raw else ("", want)
+            model = ",".join(models)
+            results, used_or = search_fts_ex(raw, limit=6, machine_model=model, allow_or=True)
             from src import glossary            # 参数里还是缩写时，补搜全称
-            for term in glossary.expansions(query, max_terms=3):
-                results += _by_model(search_fts(term, limit=6))[:3]
+            for term in glossary.expansions(keywords, max_terms=3):
+                results += search_fts(term, limit=3, machine_model=model)
             collector.add(results, tool="keyword_search")
-            return _format(results, empty=f"未搜索到与「{query}」相关的内容。")
+            found = _format(results, empty=f"未搜索到与「{query}」相关的内容。", query=keywords or query)
+            return f"{OR_FALLBACK_NOTICE}\n{found}" if used_or else found
         return _memo("keyword_search", query, run)
 
     def semantic_search(query: str) -> str:
@@ -222,7 +230,9 @@ def build_tools(collector: SourceCollector, retriever=None, question: str = "", 
                 from src import acl
                 from src.engine import _init_engine, _retrieve_semantic
                 eng = _init_engine()
-                nodes = _retrieve_semantic(eng, query, acl.get_current_user(), eng.get("top_k", 8))
+                keywords, models = split_model_query(query, machine_model)
+                nodes = _retrieve_semantic(eng, keywords, acl.get_current_user(), eng.get("top_k", 8),
+                                           want_models=models)
             except acl.PermissionDenied:
                 return "（没有检索权限）"
             except Exception as e:
@@ -240,7 +250,6 @@ def build_tools(collector: SourceCollector, retriever=None, question: str = "", 
                     "machine_model": m.get("machine_model", ""),
                     "text": n.get_content(),
                 })
-            results = _by_model(results)
             collector.add(results, tool="semantic_search")
             return _format(results, empty=f"未检索到与「{query}」语义相关的内容。")
         return _memo("semantic_search", query, run)
@@ -276,9 +285,14 @@ def build_tools(collector: SourceCollector, retriever=None, question: str = "", 
         定位根因或想找处置先例时使用。
         参数 query: 故障现象或报警码关键词。"""
         def run():
-            results = _by_model(search_fts(query.strip(), doc_type="fault_history", limit=12))[:6]
+            raw = query.strip()
+            keywords, models = split_model_query(raw, machine_model) if raw else ("", want)
+            model = ",".join(models)
+            results, used_or = search_fts_ex(raw, doc_type="fault_history", limit=6,
+                                             machine_model=model, allow_or=True)
             collector.add(results, tool="fault_history_lookup")
-            return _format(results, empty=f"故障履历中未找到与「{query}」相似的案例。")
+            found = _format(results, empty=f"故障履历中未找到与「{query}」相似的案例。", query=keywords or query)
+            return f"{OR_FALLBACK_NOTICE}\n{found}" if used_or else found
         return _memo("fault_history_lookup", query, run)
 
     def inspect_diagram(query: str) -> str:

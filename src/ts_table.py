@@ -39,6 +39,7 @@ SOURCE_CATEGORIES = ("fault_history", "worklog", "customer_deliverable")
 WINDOW_CHARS = 2600          # 每次送给模型的原文长度
 MIN_CONTENT_CHARS = 40       # 去掉模板字样后不足这么多字的段落跳过（空模板）
 OCC_GAP_DAYS = 3             # 相隔这么多天以内的记录算同一次发生
+WORKLOG_PREFIX = "xlsx|"     # 履历按机台和事件独立送审，同码也不能混进已确认的条目
 _TEMPLATE_WORDS = re.compile(r"故障日期|机台|Error Code|故障现象|根因分析|解决方案|处理人员|[:：()（）\s]")
 
 CASE_COLS = ["case_no", "reg_date", "machine", "site", "unit", "description", "error_code", "process",
@@ -316,12 +317,18 @@ def entry_key(machine, unit, code, symptom_key) -> str:
     return f"{machine}|{unit}|" + (f"code:{ck}" if ck else f"sym:{_norm_text(symptom_key)[:30]}")
 
 
+def _from_worklog(entry):
+    return (entry["entry_key"] or "").startswith(WORKLOG_PREFIX)
+
+
 def remerge(log=print) -> int:
     """按新的 entry_key 重新归并现场条目（同码不同写法被拆开的合起来），合并后重新整理。返回合并掉的条目数。"""
     c = _conn()
     rows = c.execute("SELECT * FROM ts_entries WHERE COALESCE(origin,'field')='field' ORDER BY id").fetchall()
     groups = {}
     for e in rows:
+        if _from_worklog(e):
+            continue
         cs = c.execute("SELECT symptom_key, description FROM ts_cases WHERE entry_id=? LIMIT 1", (e["id"],)).fetchone()
         sym = (cs["symptom_key"] or cs["description"]) if cs else e["title"]
         groups.setdefault(entry_key(e["machine"], e["unit"], e["error_code"], sym), []).append(e)
@@ -360,15 +367,8 @@ def add_case(c, machine: str, case: dict, src_doc: str, section: str, customer: 
                         (key, machine, case.get("unit", "其他"), case.get("error_code", ""),
                          case.get("description") or sym, _now(), match_key(case.get("error_code", "")))).lastrowid
     date = (case.get("reg_date") or "")[:10]
-    vals = {k: case.get(k, "") for k in CASE_COLS}
-    vals.update(machine=machine, reg_date=date)
     try:
-        c.execute(f"""INSERT INTO ts_cases(entry_id, {", ".join(CASE_COLS)}, symptom_key, customer, dates,
-                      src_doc, src_section, dedup_key, review, created_at, exp_type)
-                      VALUES ({",".join("?" * (len(CASE_COLS) + 10))})""",
-                  [eid] + [vals[k] for k in CASE_COLS] + [sym, customer, json.dumps([date] if date else []),
-                                                          src_doc, section, dedup, review, _now(),
-                                                          exp_type_of(src_doc)])
+        insert_case(c, eid, machine, case, src_doc, section, customer, dedup, review)
         return eid, True
     except sqlite3.IntegrityError:
         if date:
@@ -377,6 +377,22 @@ def add_case(c, machine: str, case: dict, src_doc: str, section: str, customer: 
             c.execute("UPDATE ts_cases SET dates=? WHERE id=?", (json.dumps(ds), r["id"]))
             return eid, True
         return eid, False
+
+
+def insert_case(c, eid, machine, case, src_doc, section, customer, dedup, review="pending", *, dates=None):
+    """向已选定的条目写入案例。归并规则和事务由各来源的调用方控制。"""
+    sym = case.get("symptom_key") or case.get("description", "")
+    date = (case.get("reg_date") or "")[:10]
+    vals = {k: case.get(k, "") for k in CASE_COLS}
+    vals.update(machine=machine, reg_date=date)
+    if dates is None:
+        dates = [date] if date else []
+    c.execute(f"""INSERT INTO ts_cases(entry_id, {", ".join(CASE_COLS)}, symptom_key, customer, dates,
+                  src_doc, src_section, dedup_key, review, created_at, exp_type)
+                  VALUES ({",".join("?" * (len(CASE_COLS) + 10))})""",
+              [eid] + [vals[k] for k in CASE_COLS] + [sym, customer, json.dumps(dates),
+                                                      src_doc, section, dedup, review, _now(),
+                                                      exp_type_of(src_doc)])
 
 
 def occurrences(cases) -> list:
@@ -425,6 +441,8 @@ CONSOLIDATE_PROMPT = """下面是 Nikon {machine}「{unit}」同一类故障{cod
 
 def consolidate(c, eid: int):
     e = c.execute("SELECT * FROM ts_entries WHERE id=?", (eid,)).fetchone()
+    if e and _from_worklog(e):
+        return  # 保留履历原文的最终措施和弯路，不让批量重整交给模型改写
     cases = c.execute("SELECT * FROM ts_cases WHERE entry_id=? ORDER BY reg_date, id", (eid,)).fetchall()
     if not cases:
         return
@@ -680,6 +698,9 @@ def alarm_view(e: dict, rel: list, md: bool = True) -> str:
 # ── 5. 查询 / 可见性 / 编辑（网页和智能体用）────────────────────────────
 def _visible(user, e, admin: bool, conn=None) -> bool:
     from src import acl
+    # 即使在未启用 ACL 的本地环境，已确认的同码原厂条目也不能带出待审履历。
+    if not admin and e["status"] != "confirmed" and _from_worklog(e):
+        return False
     if admin or not acl.security_enabled():
         return True
     if e["status"] != "confirmed":
@@ -873,7 +894,7 @@ def lookup_for_agent(query: str, user, want_models=None, k: int = 4) -> str:
     # 报警名称：STG 码换算后从原文 / 手册取主码名称（现场记录常只抄了报警文字、没记数字）
     names = []
     for ctrl, main, det in parse(q):
-        txt = code_lookup(f"{ctrl}-{main}-{det}" if det else f"{ctrl}-{main}") or ""
+        txt = code_lookup(f"{ctrl}-{main}-{det}" if det else f"{ctrl}-{main}", want_models=want_models) or ""
         m = re.search(rf"#{main}H[^）)]*[）)]：\s*(.+?)(?:\(|（|\n|$)", txt)   # 必须是这个主码自己的名称
         words = [w for w in re.findall(r"[a-z0-9]+", (m.group(1) if m else "").lower()) if len(w) >= 3]
         if len(words) >= 2:
@@ -886,6 +907,9 @@ def lookup_for_agent(query: str, user, want_models=None, k: int = 4) -> str:
         hay_words = set(re.findall(r"[a-z0-9]+", hay))
         if e["match_key"] and e["match_key"] in mkeys:
             score, why = 12, ""
+        elif len(codes) == 1 and _from_worklog(e) and codes[0] in (e["error_code"] or "").split("；")[1:]:
+            # 履历常并列控制器码和激光器码，单查第二个码时也能找到已确认记录。
+            score, why = 10, ""
         elif ec and any(cd in ec or ec in cd for cd in codes if len(cd) >= 4):
             score, why = 10, ""
         elif names and (e["origin"] or "field") != "oem" and not re.match(r"^[0-9A-F]{2}-", e["match_key"] or "") \
@@ -913,6 +937,12 @@ def lookup_for_agent(query: str, user, want_models=None, k: int = 4) -> str:
             continue
         seen.add(gk)
         rel = related(e["id"], user, False)
+        # 同码结果只展示一次。补回独立送审的现场履历，hits 已按确认状态和权限过滤。
+        if e["match_key"] and e["origin"] != "oem":
+            rel += [other for _, other in hits
+                    if other["id"] != e["id"] and other["origin"] != "oem"
+                    and (other["machine"], other["match_key"]) == gk
+                    and (_from_worklog(e) or _from_worklog(other))]
         head = "Troubleshooting 表" if (e["origin"] or "field") != "oem" else "原厂 Troubleshooting Guide"
         out.append(f"【{head}】{e['title']}{e.get('_why', '')}\n" + alarm_view(e, rel, md=False))
         if len(out) >= k:

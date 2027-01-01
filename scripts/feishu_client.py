@@ -8,6 +8,7 @@ A 路（灌库 sync_feishu.py）与 B 路（MCP 工具 nikon_query_worklog）共
 
 鉴权走 feishu_auth.get_user_token()（自动带 user_access_token，过期自动刷新/提示）。
 """
+import datetime
 import os
 import re
 import sys
@@ -93,17 +94,25 @@ def get_last_edit(doc_id: str):
 
 
 # ── 工作日志解析（按日期切块）─────────────────────────────────────
-# 行首日期：2026/08/5、2026-08-03、2026.8.3 均可；
-# 兼容「日期后同一行跟标题」的新写法，如「2026/10/03 苏州星钥光子 S207D（8632018）」
-_DATE_RE = re.compile(r"^[ \t　]*(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})(?:[ \t　].*)?$", re.M)
+# 行首日期可带分隔符或写成 YYYYMMDD，标题须以空白、｜、|、·、：或 : 隔开。
+_DATE_RE = re.compile(
+    r"^[ \t　]*(20\d{2})(?:[/.-](\d{1,2})[/.-](\d{1,2})|(\d{4}))(?=$|[\s｜|·：:])",
+    re.M,
+)
 
 
 def parse_worklog(content: str):
-    """按日期把日志切成 [{'date':'YYYY-MM-DD', 'text': 当天全文}], 最新在前。"""
-    marks = [
-        (m.start(), f"{int(m[1]):04d}-{int(m[2]):02d}-{int(m[3]):02d}")
-        for m in _DATE_RE.finditer(content)
-    ]
+    """按日期行切块，按原文顺序返回 [{'date': 'YYYY-MM-DD', 'text': 含标题的全文}]。"""
+    marks = []
+    for m in _DATE_RE.finditer(content):
+        year, month, day, mmdd = m.groups()
+        if mmdd:
+            month, day = mmdd[:2], mmdd[2:]
+        try:
+            parsed = datetime.date(int(year), int(month), int(day))
+        except ValueError:
+            continue
+        marks.append((m.start(), parsed.isoformat()))
     days = []
     for i, (pos, date) in enumerate(marks):
         end = marks[i + 1][0] if i + 1 < len(marks) else len(content)
