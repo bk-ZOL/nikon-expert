@@ -6,9 +6,8 @@
 #   1. tokenize='unicode61' -> 'trigram'：unicode61 把连续汉字当成一个 token，
 #      中文关键词几乎搜不到；trigram 做 3 字符子串匹配，中英文通吃。
 #   2. trigram 对 <3 字符的查询词（如「漏水」「载台」）无能为力，
-#      search_fts 检测到短 CJK 词或 MATCH 零命中时自动降级为 LIKE 扫描。
-#      当前数据量（百级文档、千级记录）下 LIKE 也是毫秒级。
-#   3. 其余接口签名、返回格式与旧版完全一致，调用方无需改动。
+#      不足 3 字符的中英文词用 LIKE 做字面量匹配。
+#   3. 工具可显式开启零命中 OR 降级；引擎默认仍为严格匹配。
 #
 # 已有数据的库请先跑 scripts/migrate_fts_trigram.py。
 
@@ -24,6 +23,7 @@ except ImportError:
 from pathlib import Path
 from typing import Optional
 from dotenv import load_dotenv
+from src.machine_model import split_model_query, sql_model_match
 
 load_dotenv()
 
@@ -34,7 +34,8 @@ import threading
 _tls = threading.local()
 _init_path: Optional[str] = None
 
-_CJK_RE = re.compile(r'[\u4e00-\u9fff\u3040-\u30ff]')
+OR_FALLBACK_NOTICE = "【已降级为 OR】没有记录同时包含全部关键词，已按命中词数和 BM25 排序。"
+_MODEL = "COALESCE(NULLIF(doc_fts.machine_model, ''), m.machine_model, '')"
 
 
 def init_fts(db_path: str = None) -> sqlite3.Connection:
@@ -128,18 +129,6 @@ def delete_doc_fts_by_name(doc_name: str) -> int:
 # 查询
 # ─────────────────────────────────────────────────────────────
 
-def _needs_like_fallback(query: str) -> bool:
-    """
-    含 <3 字符 CJK 词的查询 trigram 无法命中，需走 LIKE。
-    去掉 FTS 语法字符后按空白切词判断。
-    """
-    cleaned = re.sub(r'["\*\(\)]', ' ', query)
-    for term in cleaned.split():
-        if _CJK_RE.search(term) and len(term) < 3:
-            return True
-    return False
-
-
 def _row_to_dict(r) -> dict:
     return {
         "doc_id": r[0], "doc_name": r[1], "doc_type": r[2],
@@ -149,57 +138,190 @@ def _row_to_dict(r) -> dict:
     }
 
 
-def _search_like(query: str, doc_type: str, machine_model: str, limit: int, user=None) -> list:
-    """
-    LIKE 子串降级搜索。多词 = AND。
-    评分用命中次数的负数，模拟 bm25 的「越小越好」，
-    保证 router.merge_results 的 abs() 归一化逻辑不用改。
-    """
-    conn = _get_conn()
+def _quote_fts(term: str) -> str:
+    """FTS5 短语。连字符、冒号、OR 等均按字面量检索。"""
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _quote_content_fts(term: str) -> str:
+    """限定在内容三列匹配，避免 machine_model 元数据列干扰正文短语和 OR 计分。"""
+    return "{doc_name section_title text} : " + _quote_fts(term)
+
+
+def _like_term(term: str) -> tuple:
+    # LIKE 的 % 和 _ 也必须按字面量处理，避免型号中的下划线变成通配符。
+    pattern = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+    fields = ("text", "section_title", "doc_name")
+    clause = " OR ".join(f"doc_fts.{field} LIKE ? ESCAPE '!'" for field in fields)
+    return f"({clause})", [pattern] * len(fields)
+
+
+def _or_hits(terms: list) -> tuple:
+    """对各词的命中取并集。每个词每行最多贡献一次，rank 默认即 BM25。"""
+    queries, params = [], []
+    for term in terms:
+        if len(term) >= 3:
+            queries.append("SELECT rowid AS id, rank AS score FROM doc_fts WHERE doc_fts MATCH ?")
+            params.append(_quote_content_fts(term))
+        else:
+            # trigram 不索引短词，短词只参与命中词数，不伪造 BM25 分数。
+            clause, patterns = _like_term(term)
+            queries.append(f"SELECT rowid AS id, 0 AS score FROM doc_fts WHERE {clause}")
+            params.extend(patterns)
+    # 分词 BM25 之和等价于 MATCH OR 的 BM25。只聚合行号和分数，不复制大段原文。
+    return f"""
+        JOIN (
+            SELECT id, COUNT(*) AS n, SUM(score) AS score
+            FROM ({" UNION ALL ".join(queries)})
+            GROUP BY id
+        ) AS hits ON hits.id = doc_fts.rowid
+    """, params
+
+
+def _parse_terms(query: str) -> list:
+    """保留显式引号内的短语；重复词只计算一次。"""
+    terms = {}
+    for phrase, word in re.findall(r'"([^"]*)"|(\S+)', query):
+        term = (phrase or word).strip()
+        if term:
+            terms.setdefault(term.lower(), term)
+    return list(terms.values())
+
+
+def _search_like(terms: list, doc_type: str, machine_model: str, limit: int, user=None) -> list:
+    """纯 LIKE 路径（仅用于不足 3 字符的短词或 MATCH 零命中兜底），延续负命中次数评分。"""
     from src import acl
-    acl_clause, acl_params = acl.fts_acl_clause(user)  # security 关闭→("", [])
-    terms = [t for t in re.sub(r'["\*\(\)]', ' ', query).split() if t]
-    if not terms:
+    if not terms or limit == 0:
         return []
-
-    # SQL 里的参数出现顺序 = SELECT 的 score 表达式 -> WHERE 条件 -> LIMIT
-    score_params, where_parts, where_params = [], [], []
-    occurrence = []
-    for t in terms:
-        occurrence.append(
-            "((length(doc_fts.text) - length(replace(doc_fts.text, ?, ''))) / length(?))"
-        )
-        score_params.extend([t, t])
-        where_parts.append(
-            "(doc_fts.text LIKE ? OR doc_fts.section_title LIKE ? OR doc_fts.doc_name LIKE ?)"
-        )
-        where_params.extend([f"%{t}%"] * 3)
-    score_expr = " + ".join(occurrence)
-
-    where = " AND ".join(where_parts)
+    conn = _get_conn()
+    acl_clause, acl_params = acl.fts_acl_clause(user)
+    filters, filter_params = "", []
     if doc_type:
-        where += " AND doc_fts.doc_type = ?"
-        where_params.append(doc_type)
+        filters += " AND doc_fts.doc_type = ?"
+        filter_params.append(doc_type)
     if machine_model:
-        where += " AND doc_fts.machine_model = ?"
-        where_params.append(machine_model)
-    where += acl_clause
-    where_params += acl_params
-
+        conn.create_function("model_match", 2, sql_model_match, deterministic=True)
+        filters += f" AND model_match({_MODEL}, ?)"
+        filter_params.append(machine_model)
+    clauses, params = [], []
+    for term in terms:
+        clause, args = _like_term(term)
+        clauses.append(clause)
+        params.extend(args)
+    occurrence = "(length(doc_fts.text) - length(replace(doc_fts.text, ?, ''))) / length(?)"
+    score = "-(" + " + ".join([occurrence] * len(terms)) + ")"
+    scores = [arg for term in terms for arg in (term, term)]
     sql = f"""
-        SELECT
-            doc_fts.doc_id, doc_fts.doc_name, doc_fts.doc_type,
-            doc_fts.machine_model, doc_fts.section_title, doc_fts.text,
-            -({score_expr}) AS score,
-            COALESCE(m.file_path, '') AS file_path
+        SELECT doc_fts.doc_id, doc_fts.doc_name, doc_fts.doc_type,
+               {_MODEL}, doc_fts.section_title, doc_fts.text,
+               {score} AS score, COALESCE(m.file_path, '') AS file_path
         FROM doc_fts
         LEFT JOIN doc_meta m ON doc_fts.doc_id = m.doc_id
-        WHERE {where}
-        ORDER BY score
+        WHERE {" AND ".join(clauses)}{filters}{acl_clause}
+        ORDER BY score, doc_fts.rowid
         LIMIT ?
     """
-    rows = conn.execute(sql, score_params + where_params + [limit]).fetchall()
-    return [_row_to_dict(r) for r in rows]
+    rows = conn.execute(sql, scores + params + filter_params + acl_params + [limit])
+    return [_row_to_dict(row) for row in rows]
+
+
+def _search_terms(
+    terms: list,
+    doc_type: str,
+    machine_model: str,
+    limit: int,
+    user,
+    allow_or: bool,
+    *,
+    like_rescue: bool = True,
+    content_only: bool = False,
+    or_terms: list = None,
+) -> tuple:
+    from src import acl
+    acl_clause, acl_params = acl.fts_acl_clause(user)
+    if not terms or limit == 0:
+        return [], False
+
+    conn = _get_conn()
+    filters = ""
+    filter_params = []
+    if doc_type:
+        filters += " AND doc_fts.doc_type = ?"
+        filter_params.append(doc_type)
+    if machine_model:
+        # 连接级函数，MATCH、LIKE 和 OR 降级共用完整机型标签语义，先过滤再 LIMIT。
+        conn.create_function("model_match", 2, sql_model_match, deterministic=True)
+        filters += f" AND model_match({_MODEL}, ?)"
+        filter_params.append(machine_model)
+
+    def fetch(where, params, score, join="", order=""):
+        sql = f"""
+            SELECT doc_fts.doc_id, doc_fts.doc_name, doc_fts.doc_type,
+                   {_MODEL}, doc_fts.section_title, doc_fts.text,
+                   {score} AS score, COALESCE(m.file_path, '') AS file_path
+            FROM doc_fts {join}
+            LEFT JOIN doc_meta m ON doc_fts.doc_id = m.doc_id
+            WHERE {where}{filters}{acl_clause}
+            ORDER BY {order} score, doc_fts.rowid
+            LIMIT ?
+        """
+        rows = conn.execute(sql, params + filter_params + acl_params + [limit])
+        return [_row_to_dict(row) for row in rows]
+
+    indexed = [t for t in terms if len(t) >= 3]
+    literal = [t for t in terms if len(t) < 3]
+    if indexed:
+        clauses = ["doc_fts MATCH ?"]
+        quote = _quote_content_fts if content_only else _quote_fts
+        params = [" AND ".join(quote(term) for term in indexed)]
+        for term in literal:
+            clause, args = _like_term(term)
+            clauses.append(clause)
+            params.extend(args)
+        results = fetch(" AND ".join(clauses), params, "bm25(doc_fts)")
+    else:
+        results = _search_like(terms, doc_type, machine_model, limit, user)
+    fallback_terms = or_terms or terms
+    if not results and allow_or and len(fallback_terms) > 1:
+        join, params = _or_hits(fallback_terms)
+        return fetch("1", params, "hits.score", join, "hits.n DESC,"), True
+    if not results and indexed and like_rescue:
+        # 引擎和单词查询保留原有的零命中 LIKE 兜底，兼容旧索引。
+        results = _search_like(terms, doc_type, machine_model, limit, user)
+    return results, False
+
+
+def search_fts_ex(
+    query: str,
+    doc_type: str = None,
+    machine_model: str = None,
+    limit: int = 8,
+    user=None,
+    *,
+    allow_or: bool = False,
+) -> tuple[list, bool]:
+    """返回 (命中列表, 是否已降级为 OR)。始终先按 AND 检索，权限与机型过滤先于 LIMIT。"""
+    raw = (query or "").strip()
+    if not raw:
+        return [], False
+    stripped, want = split_model_query(raw, machine_model)
+    model_filter = ",".join(want)
+    raw_terms = _parse_terms(raw)
+    stripped_terms = _parse_terms(stripped)
+    # 查询中含机型词（如 "pre-aligner NSR-S207D" 或 "NSR-S207D"）时：
+    # 先按原始完整短语在机型过滤范围内做严格 AND；有命中说明正文明确含该型号字面量，
+    # 不应丢失短语精度；若 0 命中再按剥离机型词后的关键词在机型范围内检索（兼容正文未写机型的文档）。
+    if raw_terms != stripped_terms:
+        strict_hits, _ = _search_terms(
+            raw_terms, doc_type, model_filter, limit, user,
+            allow_or=False, like_rescue=False, content_only=True,
+        )
+        if strict_hits:
+            return strict_hits, False
+    return _search_terms(
+        stripped_terms, doc_type, model_filter, limit, user, allow_or,
+        or_terms=raw_terms if raw_terms != stripped_terms else None,
+    )
 
 
 def search_fts(
@@ -208,66 +330,48 @@ def search_fts(
     machine_model: str = None,
     limit: int = 8,
     user=None,
+    *,
+    allow_or: bool = False,
 ) -> list:
-    """
-    BM25 全文搜索（trigram），短 CJK 词 / 零命中时自动降级 LIKE。
-    返回: [{"doc_id", "doc_name", "doc_type", "machine_model", "section_title",
-            "text", "score", "file_path"}]
+    """兼容原有检索入口。引擎默认不放宽多词 AND 条件。"""
+    results, _ = search_fts_ex(query, doc_type, machine_model, limit, user, allow_or=allow_or)
+    return results
 
-    user: acl.User。security 开启时按 ACL 预过滤（过滤先于 LIMIT，避免召回塌陷）。
-    """
-    conn = _get_conn()
 
+def search_fts_exact(code: str, limit: int = 8, user=None, machine_model: str = None) -> list:
+    """整段按单一短语查 Error Code / 部件号，包含空格时也不拆词或降级为 OR。"""
+    raw = (code or "").strip()
+    if not raw:
+        return []
+    stripped, want = split_model_query(raw, machine_model)
+    model_filter = ",".join(want)
+    if stripped != raw:
+        strict_hits, _ = _search_terms([raw], None, model_filter, limit, user, allow_or=False, like_rescue=False, content_only=True)
+        if strict_hits:
+            return strict_hits
+    terms = [stripped.strip()] if stripped.strip() else []
+    results, _ = _search_terms(terms, None, model_filter, limit, user, allow_or=False)
+    return results
+
+
+def search_error_titles(digits: str, user=None, machine_model: str = None) -> list:
+    """按错误码后缀查可见的原文标题。消歧前不设 LIMIT，也不匹配正文中的引用。"""
     from src import acl
-    acl_clause, acl_params = acl.fts_acl_clause(user)  # security 关闭→("", [])
-
-    if _needs_like_fallback(query):
-        return _search_like(query, doc_type, machine_model, limit, user)
-
-    where = "doc_fts MATCH ?"
-    params = [query]
-    if doc_type:
-        where += " AND doc_type = ?"
-        params.append(doc_type)
+    conn = _get_conn()
+    clause, params = acl.fts_acl_clause(user)
+    m_clause, m_params = "", []
     if machine_model:
-        where += " AND machine_model = ?"
-        params.append(machine_model)
-    where += acl_clause
-    params += acl_params
-
-    sql = f"""
-        SELECT
-            doc_fts.doc_id, doc_fts.doc_name, doc_fts.doc_type,
-            doc_fts.machine_model, doc_fts.section_title, doc_fts.text,
-            bm25(doc_fts) AS score,
-            COALESCE(m.file_path, '') AS file_path
-        FROM doc_fts
-        LEFT JOIN doc_meta m ON doc_fts.doc_id = m.doc_id
-        WHERE {where}
-        ORDER BY score
-        LIMIT ?
-    """
-    params.append(limit)
-
-    try:
-        rows = conn.execute(sql, params).fetchall()
-    except sqlite3.OperationalError:
-        # FTS 语法解析失败（特殊字符等）-> LIKE 兜底
-        return _search_like(query, doc_type, machine_model, limit, user)
-
-    if not rows:
-        return _search_like(query, doc_type, machine_model, limit, user)
-
-    return [_row_to_dict(r) for r in rows]
-
-
-def search_fts_exact(code: str, limit: int = 8, user=None) -> list:
-    """
-    精确匹配 Error Code / 部件号。
-    用 FTS5 phrase query: MATCH '"E-5301"'；短码由 search_fts 内部降级兜底。
-    """
-    quoted = f'"{code}"'
-    return search_fts(quoted, limit=limit, user=user)
+        conn.create_function("model_match", 2, sql_model_match, deterministic=True)
+        m_clause = f" AND model_match({_MODEL}, ?)"
+        m_params = [machine_model]
+    rows = conn.execute(f"""
+        SELECT doc_fts.doc_id, doc_fts.doc_name, doc_fts.doc_type, {_MODEL},
+               doc_fts.section_title, doc_fts.text, bm25(doc_fts), COALESCE(m.file_path, '')
+        FROM doc_fts LEFT JOIN doc_meta m ON doc_fts.doc_id = m.doc_id
+        WHERE doc_fts.doc_type = 'error_code' AND doc_fts.section_title MATCH ?{m_clause}{clause}
+        ORDER BY doc_fts.rowid
+    """, [_quote_fts(digits + "H"), *m_params, *params])
+    return [_row_to_dict(row) for row in rows]
 
 
 def fts_status() -> dict:
@@ -283,7 +387,8 @@ def fts_status() -> dict:
         return {"records": 0, "documents": 0, "status": str(e)}
 
 
-def index_directory(dir_path: str, pattern: str = "*.md", doc_type: str = "grep_source") -> dict:
+def index_directory(dir_path: str, pattern: str = "*.md", doc_type: str = "grep_source",
+                    machine_model: str = "") -> dict:
     """
     Karpathy 式批量索引：直接读文件原文写入 FTS，不向量化。
     支持通配符: "*.md", "*.txt", "*.pdf", "*.md;*.txt"（分号分隔多类型）
@@ -345,7 +450,7 @@ def index_directory(dir_path: str, pattern: str = "*.md", doc_type: str = "grep_
         for sec_title, sec_text in sections:
             if not sec_text.strip():
                 continue
-            ingest_fts(rid, doc_name, doc_type, "", sec_title, sec_text, str(f))
+            ingest_fts(rid, doc_name, doc_type, machine_model, sec_title, sec_text, str(f))
             results["records"] += 1
 
         results["indexed"] += 1

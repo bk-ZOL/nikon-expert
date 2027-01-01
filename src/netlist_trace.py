@@ -2,6 +2,7 @@
 按接插件号 / 线缆号 / 设备名一跳一跳列出连接关系和所在页码，结果按树状显示（每条下面缩进的是从它引出的下一跳）。
 
 规则：
+- 板卡名按完整标识符查找；板名中的 DRV1、X4P 等片段不能当接头追线。
 - J 与 P 同号视为对插（J7554A ≡ P7554A），合并成同一个接头节点。
 - 只有"全局唯一"的接插件号（J/P + 4 位以上数字）才跨页追；
   CN1、CN7、TB4、PS23 这类板上局部编号只在同一页内连接，避免把不相干的板串在一起。
@@ -20,6 +21,8 @@ import os
 import re
 import sqlite3
 
+from src.exact_channels import extract_board_names, without_board_names
+
 _TOK = re.compile(r"[A-Z]{1,4}\d{1,5}[A-Z]{0,3}\d?")
 _JP = re.compile(r"[JP](\d{2,5}[A-Z]{0,3}\d?)")
 _UNIQ = re.compile(r"J/P\d{4}[A-Z0-9]*")
@@ -32,10 +35,18 @@ _BLOCK_LUMPED = os.getenv("NETLIST_BLOCK_LUMPED", "0") == "1"
 def keys_of(*fields) -> set:
     ks = set()
     for f in fields:
-        for t in _TOK.findall((f or "").upper().replace(" ", "")):
+        text = (f or "").upper()
+        # 接头栏有时混写板名，不能把共享的板名片段连成下一跳。
+        if "-" in text:
+            text = without_board_names(text)
+        for t in _TOK.findall(text.replace(" ", "")):
             m = _JP.fullmatch(t)
             ks.add("J/P" + m.group(1) if m else t)
     return ks
+
+
+def _boards_of(edge) -> frozenset[str]:
+    return frozenset(extract_board_names(" ".join((*edge["a"], *edge["b"]))))
 
 
 def _uniq(k: str) -> bool:
@@ -99,11 +110,12 @@ def load():
     for r in rows:
         keys = keys_of(r[4], r[5], r[9], r[10])
         cab = _cable_no(r[3])
-        sig = (cab, frozenset(keys)) if keys else None
         e = {"a": (r[4] or "", r[5] or "", " ".join(x for x in r[6:9] if x)),
              "b": (r[9] or "", r[10] or "", " ".join(x for x in r[11:14] if x)),
              "adev": r[6] or "", "bdev": r[11] or "",
              "cable": r[3] or "", "wires": r[14] or ""}
+        # 不同板的局部接头可能同号，合并时也要保留板名。
+        sig = (cab, frozenset(keys), _boards_of(e)) if keys else None
         if sig in gidx:
             g = groups[gidx[sig]]
         else:
@@ -315,20 +327,26 @@ def trace(query: str, max_hops: int = 3, max_lines: int = 80) -> str:
             return [j for j in hits if same_model(j, frm)]
         return [j for j in hits if share_page(j, frm)]
 
-    start = keys_of(q)
-    roots = set()
-    for k in start:
-        roots |= set(lookup(k))
-    cq = _cable_no(q)
-    if not roots and cq:
-        roots = {i for i, g in enumerate(G) if g["cab"] == cq}
-    if not roots:
-        ql = q.lower()
-        roots = {i for i, g in enumerate(G)
-                 if ql in g["best"]["a"][2].lower() or ql in g["best"]["b"][2].lower()}
-    if not roots:
-        return (f"线表里没找到「{q}」。可以试试接插件号（J7554A、P1394A）、线缆号（4S095-884）、"
-                f"设备名（Robot Controller），或者用 nikon_view_diagram 直接搜图。")
+    boards = set(extract_board_names(q))
+    if boards:
+        start, cq = set(), ""
+        roots = {i for i, g in enumerate(G) if boards <= _boards_of(g["best"])}
+        if not roots:
+            return (f"线表未命中完整板卡名「{'、'.join(sorted(boards))}」。"
+                    "请用 nikon_view_diagram 按完整板名查看原图，核对接插件号后再追线。")
+    else:
+        start = keys_of(q)
+        roots = {i for k in start for i in lookup(k)}
+        cq = _cable_no(q)
+        if not roots and cq:
+            roots = {i for i, g in enumerate(G) if g["cab"] == cq}
+        if not roots:
+            ql = q.lower()
+            roots = {i for i, g in enumerate(G)
+                     if ql in g["best"]["a"][2].lower() or ql in g["best"]["b"][2].lower()}
+        if not roots:
+            return (f"线表里没找到「{q}」。可以试试接插件号（J7554A、P1394A）、线缆号（4S095-884）、"
+                    f"设备名（Robot Controller），或者用 nikon_view_diagram 直接搜图。")
 
     # 广度优先：每条连接记下是从谁、经哪个接头引出来的（取最短路径），再按树打印
     children, folded, mark = {}, {}, {}

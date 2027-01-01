@@ -69,7 +69,8 @@ async def health():
 async def api_query(request: QueryRequest):
     """SSE 流式查询"""
     from src.router import auto_mode, classify_query, get_route_weights, merge_results, extract_error_codes
-    from src.engine import _build_context
+    from src.engine import _build_context, _retrieve_semantic
+    from src.machine_model import split_model_query
     from src.prompts import KNOWLEDGE_QA_PROMPT, TROUBLESHOOTING_PROMPT, NO_RESULT_RESPONSE
     from llama_index.core import Settings
 
@@ -80,6 +81,7 @@ async def api_query(request: QueryRequest):
         raise HTTPException(400, "问题不能为空")
 
     mode = auto_mode(question)
+    keywords, want = split_model_query(question)
     history = request.history or []
 
     def event_generator():
@@ -96,25 +98,23 @@ async def api_query(request: QueryRequest):
             if fts_conn:
                 try:
                     prefix = "" if request.team_id == "default" else f"{request.team_id}_"
-                    codes = extract_error_codes(question)
-                    if codes:
-                        fts_results = _search_fts_with_conn(fts_conn, prefix, codes[0], limit=top_k, exact=True)
-                    else:
-                        fts_query = question.replace("？", "").replace("?", "").strip()
-                        if fts_query:
-                            fts_results = _search_fts_with_conn(fts_conn, prefix, fts_query, limit=top_k)
+                    codes = extract_error_codes(keywords)
+                    fts_query = codes[0] if codes else keywords.replace("？", "").replace("?", "").strip()
+                    if fts_query:
+                        fts_results = _search_fts_with_conn(fts_conn, prefix, fts_query, limit=top_k,
+                                                            exact=bool(codes), want=want)
                 except Exception:
                     pass
 
             # 语义检索
             semantic_results = []
             try:
-                nodes = eng["retriever"].retrieve(question)
+                nodes = _retrieve_semantic(eng, keywords, None, top_k, want_models=want)
                 semantic_results = [n for n in nodes if (n.score or 0.0) >= threshold]
             except Exception:
                 pass
 
-            merged = merge_results(fts_results, semantic_results, fts_w, sem_w, top_n=top_k)
+            merged = merge_results(fts_results, semantic_results, fts_w, sem_w, top_n=top_k, query=question)
             context, citations, citations_data, has_result = _build_context(merged, mode)
 
             if not has_result:
@@ -156,22 +156,21 @@ async def api_query(request: QueryRequest):
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
-def _search_fts_with_conn(conn, table_prefix, query, limit=8, exact=False):
+def _search_fts_with_conn(conn, table_prefix, query, limit=8, exact=False, want=None):
     """使用特定团队连接执行 FTS 搜索"""
     fts_table = f"[{table_prefix}doc_fts]"
     meta_table = f"[{table_prefix}doc_meta]"
 
-    if exact:
-        quoted = f'"{query}"'
-        where = f"{fts_table} MATCH ?"
-        params = [quoted]
-    else:
-        where = f"{fts_table} MATCH ?"
-        params = [query]
+    model = f"COALESCE(NULLIF({fts_table}.machine_model, ''), {meta_table}.machine_model, '')"
+    where = f"{fts_table} MATCH ?"
+    params = [f'"{query}"' if exact else query]
+    if want:
+        where += f" AND model_match({model}, ?)"
+        params.append(",".join(want))
 
     sql = f"""
         SELECT {fts_table}.doc_id, {fts_table}.doc_name, {fts_table}.doc_type,
-               COALESCE({meta_table}.machine_model, '') as machine_model,
+               {model} as machine_model,
                {fts_table}.section_title, {fts_table}.text, rank as score,
                COALESCE({meta_table}.file_path, '') as file_path
         FROM {fts_table}

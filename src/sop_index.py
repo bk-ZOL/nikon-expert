@@ -433,7 +433,6 @@ def _allowed_docs(user):
     return {r[0] for r in rows}
 
 
-_MODEL_IN_TEXT_RE = re.compile(r"(?<![\w.])(?:nsr-?)?(?:s?(?:20[5-8]|30[5-8])[a-z]?|sf\d{3}|[ae][rx]-?x\d)(?![\w.])", re.I)
 _MODEL_WORD_RE = re.compile(r"^(?:nsr-?)?(?:s\d{3}[a-z]?|sf\d{3}|[ae][rx]-?x\d)$")
 
 
@@ -453,13 +452,14 @@ def search(query: str, user=None, want_models=None, machine_model: str = "", k: 
     q = (query or "").strip()
     if not q:
         return []
+    keywords, want = mm.split_model_query(q, machine_model or ",".join(want_models or []))
     allowed = _allowed_docs(user)
     ids, mat = _matrix()
     scores = {}
     if len(mat):
         # 机型名不进向量：「S207D 卤素灯更换」会被标题带 S207 的资料带偏，机型交给 model_factor 加权
         from src import glossary                 # 缩写补上全称（RR → Reticle Rotation …）
-        qe = glossary.augment(_MODEL_IN_TEXT_RE.sub(" ", q).strip() or q)
+        qe = glossary.augment(keywords)
         qv = np.asarray(_embedder().get_query_embedding(qe), dtype=np.float32)
         qv /= np.linalg.norm(qv) + 1e-9
         sims = mat @ qv
@@ -467,7 +467,7 @@ def search(query: str, user=None, want_models=None, machine_model: str = "", k: 
         scores = {ids[i]: float(sims[i]) for i in top}
     c = _conn()
     from src import glossary
-    terms = _terms(q) + [t for t in glossary.expansions(q) if t]
+    terms = _terms(keywords) + [t for t in glossary.expansions(keywords) if t]
     # 关键词：标题里出现查询词的也捞进来（向量没覆盖到的英文缩写、按钮名）
     for t in terms[:6]:
         for r in c.execute("SELECT id FROM procedures WHERE title LIKE ? OR breadcrumb LIKE ? LIMIT 200",
@@ -475,15 +475,12 @@ def search(query: str, user=None, want_models=None, machine_model: str = "", k: 
             scores.setdefault(r["id"], 0.3)
     if not scores:
         return []
-    want = want_models if want_models is not None else mm.models_in_query(q)
-    if machine_model:
-        want = mm.normalize(machine_model)
     rows = c.execute(f"SELECT * FROM procedures WHERE id IN ({','.join('?' * len(scores))})", list(scores)).fetchall()
     ranked = []
     for r in rows:
         if allowed is not None and r["doc_id"] not in allowed:
             continue
-        if machine_model and not mm.matches_query_models(r["machine_model"], want):
+        if not mm.matches_query_models(r["machine_model"], want):
             continue
         s = scores[r["id"]]
         head = f"{r['title']} {r['breadcrumb']}".lower()
@@ -507,6 +504,8 @@ def search(query: str, user=None, want_models=None, machine_model: str = "", k: 
             groups[g]["also_in"].append(r["doc_name"])
             continue
         d = dict(r)
+        if d["machine_model"]:
+            d["machine_model"] = mm.display_model(d["machine_model"], d["doc_name"])
         d.pop("emb", None)
         d["steps"] = json.loads(d["steps"])
         d["score"] = round(s, 3)

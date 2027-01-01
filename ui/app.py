@@ -999,9 +999,8 @@ def _tick_jobs(request: gr.Request = None):
 
 
 def do_error_lookup(code, request: gr.Request = None):
-    from src.error_code import from_screen
-    code = (from_screen(code or "") or [code])[0]   # 报警界面原文 → STG-10-17
-    code = (code or "").strip()
+    from src.error_code import lookup_args, result_labels
+    code, model = lookup_args(code)
     if not code:
         return "输入一个错误码，如 `E-5301`。"
     _track(request, "错误码")
@@ -1015,7 +1014,7 @@ def do_error_lookup(code, request: gr.Request = None):
         pass
     try:
         from src.fulltext import search_fts_exact
-        rows = search_fts_exact(code, limit=8)
+        rows = search_fts_exact(code, limit=8, machine_model=model)
     except acl.PermissionDenied:
         return "⛔ 无权访问相关资料。"
     except Exception as e:
@@ -1027,7 +1026,7 @@ def do_error_lookup(code, request: gr.Request = None):
         return f"未找到 **{code}** 的记录（可能未收录该错误码手册）。"
     out = [f"**{code}** 命中 {len(rows)} 条：\n"]
     for r in rows:
-        out.append(f"- 《{r.get('doc_name','')}》{r.get('section_title','')} — "
+        out.append(f"- {result_labels(r)} 《{r.get('doc_name','')}》{r.get('section_title','')} — "
                    f"{(r.get('text','') or '')[:180]}…")
     return "\n".join(out)
 

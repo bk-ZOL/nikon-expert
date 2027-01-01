@@ -7,14 +7,11 @@ import re
 from typing import Optional
 
 
-# ── Nikon 常见 Error Code 模式 ──────────────────────────────────
-# 注意：S 前缀单列——机型简写 S207/S307/S630 是「S+3位数字」，不能当错误码，
-# 否则任何提到机型的问题都会被误判为 troubleshoot→走慢速多步 agent。
-# 真 S 错误码要么带横杠(S-1234)要么 4-5 位数字(S12345)，均不与 3 位机型号冲突。
-ERROR_CODE_RE = re.compile(
-    r'\b([EWC]-?\d{3,5}|S-\d{3,5}|S\d{4,5}|P-\d{4,6}|ALM-\d{2,4}|SYS-\d{2,4}|STG-[0-9A-F]{2}(?:-[0-9A-F]{2})?)\b',
-    re.IGNORECASE,
+# 保留 router.ERROR_CODE_RE / extract_error_codes 给现有调用方。
+from src.exact_channels import (
+    ERROR_CODE_RE, extract_diagram_identifiers, extract_error_codes, without_board_names,
 )
+from src.machine_model import models_in_query
 
 # ── 光刻机部件/子系统的常见名称 ─────────────────────────────────
 COMPONENTS = [
@@ -63,6 +60,7 @@ MATERIALS = [
 # 电路图类查询关键词：命中则不降权 circuit_diagram（用户就是要查图）
 CIRCUIT_KEYWORDS = [
     "电路", "接线", "线号", "端子", "配线", "结线", "板卡", "图纸", "连接器",
+    "接哪", "接到哪", "连哪", "连到哪", "连接到哪", "接插件", "线缆", "走线", "追线", "基板",
     "circuit", "wiring", "diagram", "schematic", "connector", "pin", "harness",
 ]
 
@@ -90,7 +88,7 @@ MATERIAL_SYNONYMS = {
 def extract_key_terms(question: str) -> list:
     """抽取问题里的显著领域名词（材料/气体在前、部件在后）+ 跨语言同义词，
     用于实体优先的定向 FTS。去重保序；材料词优先，保证细节名词一定被单独检索到。"""
-    q = question.lower()
+    q = without_board_names(ERROR_CODE_RE.sub(" ", question)).lower()
     out, seen = [], set()
 
     def _add(t):
@@ -106,8 +104,9 @@ def extract_key_terms(question: str) -> list:
                 _add(syn)
     # 英文缩写/子系统名（SMIF/OHT/FOUP/RSP/AIS/WLL…）：问题里的全大写 token 多是
     # 关键技术名，整句检索易被稀释，单独定向检索。排除已单独处理的 Error Code。
-    for tok in re.findall(r"\b[A-Z][A-Z0-9]{1,7}\b", question):
-        if not ERROR_CODE_RE.match(tok):
+    # 不把 IU-DRV1-X4P 拆成 IU / DRV1 / X4P 分别召回别的板。
+    for tok in re.findall(r"(?<![A-Za-z0-9-])[A-Z][A-Z0-9]{1,7}(?![A-Za-z0-9-])", question):
+        if not ERROR_CODE_RE.fullmatch(tok) and not models_in_query(tok):
             _add(tok)
     return out
 
@@ -115,20 +114,20 @@ def extract_key_terms(question: str) -> list:
 def is_circuit_query(question: str) -> bool:
     """是否明确在查电路/接线图（此时不压制 circuit_diagram）。"""
     q = question.lower()
-    return any(k in q for k in CIRCUIT_KEYWORDS)
+    return any(k in q for k in CIRCUIT_KEYWORDS) or bool(extract_diagram_identifiers(question))
 
 
 def classify_query(question: str) -> str:
     """
     分类查询类型：
-    - exact: 含 Error Code，优先精确匹配
+    - exact: 含 Error Code 或图纸编号，优先精确匹配
     - component: 含部件名称
     - concept: 概念性问题
     - hybrid: 默认混合
     """
     q = question.lower()
 
-    if ERROR_CODE_RE.search(q):
+    if ERROR_CODE_RE.search(q) or extract_diagram_identifiers(question):
         return "exact"
 
     for comp in COMPONENTS:
@@ -231,13 +230,9 @@ def should_use_agent(question: str, mode: Optional[str] = None) -> bool:
     return _keyword_use_agent(question, mode)
 
 
-def extract_error_codes(question: str) -> list:
-    """提取查询中的 Error Code"""
-    return ERROR_CODE_RE.findall(question)
-
-
 def extract_machine_models(text: str) -> list:
     """从文本中提取 Nikon 机台型号"""
+    from src.machine_model import models_in_query
     patterns = [
         r'\b(NSR-S[6]\d{2}[CDL]?|NSR-SF[6]?\d{2}|NSR-T[6]?\d{2})\b',
         r'\b(FX-\d{3,4}[A-Z]?)\b',
@@ -246,7 +241,7 @@ def extract_machine_models(text: str) -> list:
     models = []
     for pat in patterns:
         models.extend(re.findall(pat, text, re.IGNORECASE))
-    return list(set(m.upper() for m in models))
+    return list(dict.fromkeys(models_in_query(text) + [m.upper() for m in models]))
 
 
 def get_route_weights(query_type: str) -> tuple:
@@ -308,6 +303,8 @@ def _merge_results_raw(
                 "file_path": r.get("file_path", ""), "page_start": r.get("page_start", ""),
                 "source": "fts", "score": contrib,
             }
+            if r.get("exact_match"):
+                merged[key]["exact_match"] = r["exact_match"]
 
     # ── 语义路：同理
     seen = set()
@@ -323,6 +320,8 @@ def _merge_results_raw(
         if key in merged:
             merged[key]["score"] += contrib
             merged[key]["source"] = "fts+semantic"
+            if not merged[key]["page_start"]:
+                merged[key]["page_start"] = m.get("page_start", "")
         else:
             merged[key] = {
                 "doc_id": m.get("doc_id", ""), "doc_name": m.get("doc_name", ""),
@@ -358,14 +357,16 @@ def _merge_results_raw(
 
 def merge_results(fts_results, semantic_results, fts_weight=0.5, semantic_weight=0.5,
                   top_n=6, query="", **kw):
-    """RRF 融合后按机型处理：问题点名了机型 → 只留该机型（及通用）的资料；没点名 → 自家机型优先（只降权）。"""
+    """两路在去重、截断前复核机型，避免异机型占用名额。未点名时只加权。"""
+    from src.machine_model import model_factor, models_in_query, matches_query_models
+    want = models_in_query(query)
+    if want:
+        fts_results = [r for r in fts_results if matches_query_models(r.get("machine_model"), want)]
+        semantic_results = [n for n in semantic_results
+                            if matches_query_models((n.metadata or {}).get("machine_model"), want)]
     pool = _merge_results_raw(fts_results, semantic_results, fts_weight, semantic_weight,
                               top_n=max(top_n * 3, top_n + 10), **kw)
     try:
-        from src.machine_model import model_factor, models_in_query, matches_query_models
-        want = models_in_query(query)
-        if want:   # 2026-10-15：问 207 时引用里混进 308 的资料 → 点名机型就过滤，不只是降权
-            pool = [r for r in pool if matches_query_models(r.get("machine_model", ""), want)]
         for r in pool:
             r["score"] = r.get("score", 0) * model_factor(r.get("machine_model", ""), query)
         pool.sort(key=lambda r: r.get("score", 0), reverse=True)
